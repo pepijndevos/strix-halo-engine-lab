@@ -35,6 +35,8 @@
 //   --mtp-spec 0|1 as strix-glm5-rank; STRIX_GLM_SERVE_MTP=0 disables the C1 MTP path (plain decode at every C).
 //   Batched self-speculation (G2, with MTP on): every decoding slot's window (anchor + adaptive drafts) in ONE multi-slot
 //   verify of <= 8 rows when more than one request decodes; STRIX_GLM_SERVE_G2=0 = batched plain steps (the OFF switch).
+//   With STRIX_GLM_SERVE_SAMPLED_MTP on, sampled requests take part (each sampled window decided by its own sampler under
+//   the resolved acceptance); STRIX_GLM_SERVE_G2_SAMPLED=0 = a sampled request turns every slot to batched plain steps.
 //   Needs an attention seam with multi-slot verify (Engine::verify_multi_supported; off otherwise, said at startup).
 // RTX prefill import (route off unless --rtx-prefill is set on rank 0):
 //   every rank: --import-listen IPV4:PORT (this rank's receiver, the address the RTX producer connects to)
@@ -85,6 +87,7 @@
 #include "glm/serve/glm_serve_control.hpp"
 #include "glm/serve/glm_serve_import.hpp"
 #include "glm/serve/glm_serve_lead.hpp"
+#include "glm/serve/glm_serve_spec_window.hpp"
 #include "glm/serve/glm_serve_selftest.hpp"
 #include "glm/serve/glm_serve_vision.hpp"
 #include "strix/dist/communicator.hpp"
@@ -342,6 +345,7 @@ struct EngineOps {
         st.seeded = true;
         st.disabled = s.flagged;
         st.p = s.p;
+        st.anchor = s.y0;
         if (!s.flagged) {
             st.drafts.push_back(s.draft);
             st.conf.push_back(s.confidence);
@@ -349,10 +353,14 @@ struct EngineOps {
         hp_row.at(slot) = 0;  // the seed's drafter call had one row
     }
     // One more draft of the slot's chain: the MTP extension step of decode_greedy (h' of its last draft, that draft).
-    std::uint32_t spec_draft(std::uint32_t slot) {
+    // A sampled request that draws its drafts (run.flags != 0, the chain's draft flags) draws it from the drafter row
+    // across the pair (pick_pair_draft with the uniform of the position it proposes); the lead keeps its distribution.
+    std::uint32_t spec_draft(std::uint32_t slot) { return spec_draft(slot, gs::SampledRun{}); }
+    std::uint32_t spec_draft(std::uint32_t slot, gs::SampledRun run) {
         plain_call();
         gs::SlotSpec& st = spec.at(slot);
         if (!st.seeded || st.disabled || st.drafts.empty()) throw std::logic_error("spec_draft: no drafter chain for the slot");
+        if (st.flags != run.flags) throw std::logic_error("spec_draft: the slot's chain was drawn under other sampling flags");
         const std::uint32_t token = st.drafts.back();
         auto c = control.next(3);
         const auto m = eng.mtp(slot, eng.mtp_hidden(slot) + static_cast<std::size_t>(hp_row.at(slot)) * 4096, {&token, 1},
@@ -362,14 +370,29 @@ struct EngineOps {
             st.disabled = true;
             return 0;
         }
-        st.drafts.push_back(m.id.at(0));
+        std::uint32_t draft = m.id.at(0);
+        if (run.flags != 0) {
+            gs::SampleWire wire{run.ch, 0};
+            strix::TokenDraft kept;
+            draft = gs::draw_spec_draft(run, wire, run.ch->paired() ? eng.vocab_slice() : 0U, sampling_vocab,
+                                        st.p + 1U + st.drafts.size(), [&] { return sample_row(0); }, &kept);
+            if (run.sampler) st.kept.push_back(std::move(kept));
+        }
+        st.drafts.push_back(draft);
         st.conf.push_back(m.confidence);
         hp_row[slot] = 0;
         return st.drafts.back();
     }
-    // ONE verify of every window, then per window: greedy acceptance (decode_greedy's rule, the window's budget),
-    // commit, and the drafter catch-up from the window's verify rows. Out per window: count, tokens.
+    // ONE verify of every window, then per window its acceptance: greedy (decode_greedy's rule, the window's budget) or,
+    // for a sampled window, the lead's sampler over both ranks' slices of its rows (gs::decide_spec_window). Every
+    // window is decided before any commit or catch-up (the drafter calls overwrite the verify rows' logits); then per
+    // window, in slot order: commit, the drafter catch-up from its verify rows and the next chain's first draft (drawn
+    // for a sampled request that draws its drafts). Out per window: count, tokens.
     std::vector<std::uint32_t> spec_verify(std::span<const gs::WireRow> rows, std::span<const std::uint32_t> budgets) {
+        return spec_verify(rows, budgets, gs::SpecSampling{});
+    }
+    std::vector<std::uint32_t> spec_verify(std::span<const gs::WireRow> rows, std::span<const std::uint32_t> budgets,
+                                           gs::SpecSampling sampling) {
         plain_call();
         const auto win = gs::windows_of(rows, static_cast<std::uint32_t>(spec.size()), policy.capacity);
         std::vector<ge::Row> r(rows.size());
@@ -378,40 +401,68 @@ struct EngineOps {
         const auto v = eng.verify_multi(r, cv);
         control.consume(cv);
         if (v.replay_flag) throw std::runtime_error("non-finite committed KDA row (replay)");
-        std::vector<std::uint32_t> out;
+        const bool lead = control.rank == 0;
+        if (sampling.flags != 0 && (sampling.ch == nullptr || lead != !sampling.choices.empty()))
+            throw std::logic_error("spec_verify: the lead holds the samplers of the sampled windows");
+        gs::SampleWire wire{sampling.ch, 0};
+        const std::size_t width = eng.vocab_slice();
+        const std::size_t follower_width = sampling.ch && sampling.ch->paired() ? width : 0U;
+        std::vector<sp::Accepted> acc(win.size());
+        std::vector<std::vector<std::uint32_t>> drafts(win.size());
         for (std::size_t i = 0; i < win.size(); ++i) {
             const auto& w = win[i];
-            std::vector<std::uint32_t> drafts, target(v.id.begin() + w.row0, v.id.begin() + w.row0 + w.n);
-            for (std::uint32_t j = 1; j < w.n; ++j) drafts.push_back(rows[w.row0 + j].token);
+            const std::uint32_t f = sampling.window(i);
+            std::vector<std::uint32_t> target(v.id.begin() + w.row0, v.id.begin() + w.row0 + w.n);
+            for (std::uint32_t j = 1; j < w.n; ++j) drafts[i].push_back(rows[w.row0 + j].token);
+            const gs::SlotSpec& st = spec.at(w.slot);
+            if (f != 0 && w.n > 1 && st.flags != gs::draft_flags_of(f))
+                throw std::logic_error("spec_verify: a sampled window's drafts were drawn under other flags");
             unsigned first_flag = sp::kNoFlag;
             for (std::uint32_t j = 0; j < w.n; ++j)
                 if (v.flag.at(w.row0 + j) != 0 && first_flag == sp::kNoFlag) first_flag = j;
-            const auto acc = sp::accept_greedy(drafts, target, first_flag, sp::Terminal{sp::kNoFlag, budgets[i]});
-            if (acc.abort) throw std::runtime_error("non-finite required row: request aborted (as plain greedy)");
+            acc[i] = gs::decide_spec_window(f, lead, follower_width, sampling_vocab, f != 0 && lead ? &sampling.choices[i] : nullptr,
+                rows[w.row0].pos, drafts[i], st.kept, target, first_flag, budgets[i], wire,
+                [&](std::size_t row) { return sample_row(w.row0 + row); });
+        }
+        std::vector<std::uint32_t> out;
+        for (std::size_t i = 0; i < win.size(); ++i) {
+            const auto& w = win[i];
+            const auto& a = acc[i];
+            const std::uint32_t f = sampling.window(i);
             const std::uint64_t p = rows[w.row0].pos;
-            eng.commit(w.slot, acc.rows, p);
-            std::vector<std::uint32_t> emitted(drafts.begin(), drafts.begin() + acc.m);
-            if (acc.has_bonus) emitted.push_back(acc.bonus);
+            eng.commit(w.slot, a.rows, p);
+            std::vector<std::uint32_t> emitted(drafts[i].begin(), drafts[i].begin() + a.m);
+            if (a.has_bonus) emitted.push_back(a.bonus);
             out.push_back(static_cast<std::uint32_t>(emitted.size()));
             out.insert(out.end(), emitted.begin(), emitted.end());
             gs::SlotSpec& st = spec.at(w.slot);
             const bool disabled = st.disabled;
             st = {};
-            if (acc.stop) continue;
+            if (a.stop) continue;
             // catch-up: pairs (h_j, x_{j+1}) of the committed rows, as decode_greedy
-            std::vector<std::uint32_t> cu(drafts.begin(), drafts.begin() + acc.m);
-            cu.push_back(acc.bonus);
+            std::vector<std::uint32_t> cu(drafts[i].begin(), drafts[i].begin() + a.m);
+            cu.push_back(a.bonus);
             auto c = control.next(2);
             const auto m = eng.mtp(w.slot, eng.last_hidden() + static_cast<std::size_t>(w.row0) * 4096, cu, p, c);
             control.consume(c);
             st.seeded = true;
             st.disabled = disabled || m.flagged;
-            st.p = p + acc.rows;
+            st.p = p + a.rows;
+            st.anchor = a.bonus;
+            st.flags = gs::draft_flags_of(f);
             if (!st.disabled) {
-                st.drafts.push_back(m.id.at(acc.m));
+                std::uint32_t draft = m.id.at(a.m);
+                if (st.flags != 0) {  // drawn from drafter row a.m for the token after the new frontier
+                    strix::TokenDraft kept;
+                    const gs::SampledRun run{sampling.ch, lead ? sampling.choices[i].sampler : nullptr, st.flags};
+                    draft = gs::draw_spec_draft(run, wire, follower_width, sampling_vocab, st.p + 1U,
+                                                [&] { return sample_row(a.m); }, &kept);
+                    if (lead) st.kept.push_back(std::move(kept));
+                }
+                st.drafts.push_back(draft);
                 st.conf.push_back(m.confidence);
             }
-            hp_row.at(w.slot) = acc.m;
+            hp_row.at(w.slot) = a.m;
         }
         return out;
     }
@@ -731,8 +782,25 @@ struct EngineOps {
         import_done = gs::ImportReport{id, static_cast<std::uint32_t>(gs::ImportStatus::failed), 0};
     }
     // Sampled drafts (kRunSampleDrafts): the seed draft is drawn from the drafter row of the seed call.
+    // from_seed: the C1 decoder takes over a batched-spec chain drawn under the request's flags (its seed draft's
+    // distribution is the lead's first kept draft).
     void mtp_enter(std::uint32_t r, const gs::WireRow& row, bool from_seed, gs::SampledRun run) {
-        if (from_seed || (run.flags & gs::kRunSampleDrafts) == 0) throw std::logic_error("mtp_enter: sampled seeds come from a step row");
+        if ((run.flags & gs::kRunSampleDrafts) == 0) throw std::logic_error("mtp_enter: sampled seeds draw their drafts");
+        if (from_seed) {
+            gs::SlotSpec& st = spec.at(row.slot);
+            if (st.flags != run.flags) throw std::logic_error("mtp_enter: the batched-spec chain was drawn under other flags");
+            std::vector<strix::TokenDraft> kept = std::move(st.kept);
+            mtp_enter(r, row, true);
+            sample_run = run;
+            sample_chunk = 0;
+            kept_drafts.clear();
+            if (sample_lead()) {
+                if (kept.empty() || kept[0].token != seed->draft || kept[0].position != seed->p + 1)
+                    throw std::logic_error("mtp_enter: the batched-spec seed draft was not drawn by the sampler");
+                kept_drafts.push_back(std::move(kept[0]));
+            }
+            return;
+        }
         mtp_enter(r, row, false);
         sample_run = run;
         sample_chunk = 0;
@@ -1146,6 +1214,10 @@ int main(int argc, char** argv) {
         if (strix::session::speculation_environment_off(std::getenv(strix::session::speculation_environment))) serve_mtp = false;
         bool serve_g2 = true;
         if (const char* g = std::getenv("STRIX_GLM_SERVE_G2"); g != nullptr && std::string(g) == "0") serve_g2 = false;
+        // Sampled requests in batched verify (with STRIX_GLM_SERVE_SAMPLED_MTP on and G2 on); 0: one sampled request
+        // decoding turns every slot to batched plain steps (the earlier behaviour). Rank 0's policy only.
+        bool serve_g2_sampled = true;
+        if (const char* g = std::getenv("STRIX_GLM_SERVE_G2_SAMPLED"); g != nullptr && std::string(g) == "0") serve_g2_sampled = false;
         if (mtp_cycles == 0 || mtp_cycles > gs::kMaxMtpCycles) throw std::invalid_argument("--mtp-cycles 1..64");
         if (opt.slots == 0 || opt.slots > gs::kMaxRows) throw std::invalid_argument("--slots must be 1..8 (rows per step)");
         if (opt.capacity == 0 || opt.capacity % 4 != 0) throw std::invalid_argument("--capacity must be a positive multiple of 4");
@@ -1212,10 +1284,11 @@ int main(int argc, char** argv) {
                         prefill_chunk_mtp ? 1 : 0,
                         mtp_on ? "on" : "off", eff.kmax, eff.adaptive ? 1 : 0, mtp_cycles);
             // Sampled requests through MTP at C1 (resolved row serve_sampled_mtp; opt-in until its pair gates pass).
-            std::printf("serve sampled-mtp=%s (STRIX_GLM_SERVE_SAMPLED_MTP, identity %s) sampled-accept=%s\n",
+            std::printf("serve sampled-mtp=%s (STRIX_GLM_SERVE_SAMPLED_MTP, identity %s) sampled-accept=%s sampled-g2=%s\n",
                         eff.sampled_mtp.on() ? (mtp_on ? eff.sampled_mtp.name() : "off (MTP off)") : "off",
                         eff.sampled_mtp.identity(),
-                        sampler_options.acceptance == strix::SampledAcceptance::rejection ? "rejection" : "coupled");
+                        sampler_options.acceptance == strix::SampledAcceptance::rejection ? "rejection" : "coupled",
+                        eff.sampled_mtp.on() && mtp_on && serve_g2 && serve_g2_sampled ? "on" : "off");
             // The RTX import route (FAST identity glm-pf-rtx-native-v1: imported prompts are not bitwise the pair's own
             // prefill; off unless --rtx-prefill / --import-listen are given).
             std::printf("serve import-route=%s import-listen=%s wire=v%u index-rows=%s identity=%s\n", rtx_prefill.empty() ? "off" : "rtx",
@@ -1568,6 +1641,7 @@ int main(int argc, char** argv) {
         lc.sampler_options = sampler_options;
         lc.mtp_cycles = mtp_cycles;
         lc.g2 = g2_on;
+        lc.g2_sampled = serve_g2_sampled;
         lc.spec_lookup = eff.spec_arbiter && eff.adaptive;
         lc.kmax = eff.kmax;
         lc.heartbeat_seconds = heartbeat_ms / 1000.0;
@@ -1874,14 +1948,16 @@ int main(int argc, char** argv) {
                         st.mtp_seconds > 0 ? static_cast<double>(st.mtp_tokens) / st.mtp_seconds : 0.0);
             std::printf("selftest g2: %s, cycles %llu rows %llu (%.2f rows/cycle, %llu windows), drafts %llu accepted %llu, drafter "
                         "extension calls %llu, tokens %llu in %.2f s (%.2f tok/s on the batched-spec path), handover plain steps "
-                        "%llu, re-seeds %llu\n",
+                        "%llu, re-seeds %llu, sampled windows %llu (drafts %llu accepted %llu)\n",
                         g2_on ? "on" : "off", static_cast<unsigned long long>(st.g2_cycles), static_cast<unsigned long long>(st.g2_rows),
                         st.g2_cycles ? static_cast<double>(st.g2_rows) / static_cast<double>(st.g2_cycles) : 0.0,
                         static_cast<unsigned long long>(st.g2_windows), static_cast<unsigned long long>(st.g2_drafts),
                         static_cast<unsigned long long>(st.g2_accepted), static_cast<unsigned long long>(st.g2_draft_calls),
                         static_cast<unsigned long long>(st.g2_tokens), st.g2_seconds,
                         st.g2_seconds > 0 ? static_cast<double>(st.g2_tokens) / st.g2_seconds : 0.0,
-                        static_cast<unsigned long long>(st.g2_plain), static_cast<unsigned long long>(st.g2_reseeds));
+                        static_cast<unsigned long long>(st.g2_plain), static_cast<unsigned long long>(st.g2_reseeds),
+                        static_cast<unsigned long long>(st.g2_sampled_windows), static_cast<unsigned long long>(st.g2_sampled_drafts),
+                        static_cast<unsigned long long>(st.g2_sampled_accepted));
             std::printf("rank 0: selftest %s, STOPPED\n", result.exact ? "EXACT" : "FAIL");
             return result.exact ? 0 : 3;
         }
@@ -1925,8 +2001,10 @@ int main(int argc, char** argv) {
                                     (mtp_on ? ", MTP self-speculation at C1" : "") +
                                     (g2_on ? " and in the batch" : "") + ", greedy, exact per request" +
                                     (lead.supports_sampling() ? (lc.sampled_mtp && mtp_on ? (lc.sampler_options.acceptance == strix::SampledAcceptance::coupled
-                                                                 ? "; sampling-v1 through MTP at C1 (coupled, tokens of plain sampling)"
-                                                                 : "; sampling-v1 through MTP at C1 (rejection, exact in distribution)")
+                                                                 ? (g2_on && lc.g2_sampled ? "; sampling-v1 through MTP at C1 and in the batch (coupled, tokens of plain sampling)"
+                                                                                           : "; sampling-v1 through MTP at C1 (coupled, tokens of plain sampling)")
+                                                                 : (g2_on && lc.g2_sampled ? "; sampling-v1 through MTP at C1 and in the batch (rejection, exact in distribution)"
+                                                                                           : "; sampling-v1 through MTP at C1 (rejection, exact in distribution)"))
                                                               : "; sampling-v1 uses plain decode") : "") +
                                     (rtx_prefill.empty() ? std::string()
                                                          : std::string("; prompts of >= ") + std::to_string(import_min_tokens) +
@@ -1976,6 +2054,9 @@ int main(int argc, char** argv) {
             counter("strix_glm_serve_g2_accepted_total", "Drafts accepted in batched self-speculation.", st.g2_accepted);
             counter("strix_glm_serve_g2_lookup_drafts_total", "Lookup drafts verified in batched self-speculation.", st.g2_lookup_drafts);
             counter("strix_glm_serve_g2_lookup_accepted_total", "Lookup drafts accepted in batched self-speculation.", st.g2_lookup_accepted);
+            counter("strix_glm_serve_g2_sampled_windows_total", "Windows of sampled requests in batched self-speculation.", st.g2_sampled_windows);
+            counter("strix_glm_serve_g2_sampled_drafts_total", "Drafts of sampled requests verified in batched self-speculation.", st.g2_sampled_drafts);
+            counter("strix_glm_serve_g2_sampled_accepted_total", "Drafts of sampled requests accepted in batched self-speculation.", st.g2_sampled_accepted);
             if (prefix_cache_bytes) {
                 counter("strix_glm_serve_prefix_hits_total", "Prefix cache hits.", st.prefix_hits);
                 counter("strix_glm_serve_prefix_misses_total", "Prefix cache misses.", st.prefix_misses);
