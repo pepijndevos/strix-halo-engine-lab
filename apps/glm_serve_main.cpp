@@ -1216,8 +1216,7 @@ int main(int argc, char** argv) {
         if (const char* g = std::getenv("STRIX_GLM_SERVE_G2"); g != nullptr && std::string(g) == "0") serve_g2 = false;
         // Sampled requests in batched verify (with STRIX_GLM_SERVE_SAMPLED_MTP on and G2 on); 0: one sampled request
         // decoding turns every slot to batched plain steps (the earlier behaviour). Rank 0's policy only.
-        bool serve_g2_sampled = true;
-        if (const char* g = std::getenv("STRIX_GLM_SERVE_G2_SAMPLED"); g != nullptr && std::string(g) == "0") serve_g2_sampled = false;
+        const bool serve_g2_sampled = strix::env_flag_default_on("STRIX_GLM_SERVE_G2_SAMPLED");
         if (mtp_cycles == 0 || mtp_cycles > gs::kMaxMtpCycles) throw std::invalid_argument("--mtp-cycles 1..64");
         if (opt.slots == 0 || opt.slots > gs::kMaxRows) throw std::invalid_argument("--slots must be 1..8 (rows per step)");
         if (opt.capacity == 0 || opt.capacity % 4 != 0) throw std::invalid_argument("--capacity must be a positive multiple of 4");
