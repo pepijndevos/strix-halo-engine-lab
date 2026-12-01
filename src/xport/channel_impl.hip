@@ -557,6 +557,28 @@ void Channel<Traits>::fail(const std::string& why) {
     throw std::runtime_error(why);
 }
 
+// #1331 diagnostics: the host-coherent words and the job tags at the first local timeout, read before fail() releases
+// RX with all ones. Plain host loads of the coherent page the wait loop already polls: no HIP call, no device pointer.
+template<class Traits>
+std::string Channel<Traits>::timeout_snapshot(const Job& job) const {
+    const auto word = [&](std::size_t i) { return std::to_string(__atomic_load_n(&flags_host_[i], __ATOMIC_ACQUIRE)); };
+    const auto tag = [](const Job& j) {
+        std::string s = "seq " + std::to_string(j.sequence) + " bytes " + std::to_string(j.bytes);
+        if constexpr (requires { j.tag.kind; }) s += " kind " + std::to_string(static_cast<unsigned long long>(j.tag.kind));
+        if constexpr (requires { j.tag.layer; }) s += " layer " + std::to_string(j.tag.layer);
+        if constexpr (requires { j.tag.step; }) s += " step " + std::to_string(j.tag.step);
+        s += std::string(" seal ") + (j.seal ? "1" : "0") + " head " + std::to_string(j.head);
+        return s;
+    };
+    const std::uint64_t d = done_.load(std::memory_order_acquire);
+    const std::uint64_t p = posted_.load(std::memory_order_acquire);
+    std::string s = " [flags tx " + word(kTxFlag) + " rx " + word(kRxFlag) + " head " + word(kHeadFlag) + " abort " +
+                    word(kAbortWord) + "; posted " + std::to_string(p) + " done " + std::to_string(d) +
+                    "; job {" + tag(job) + "}";
+    if (d > 0) s += "; previous {" + tag(jobs_[(d - 1) % kQueue]) + "}";
+    return s + "]";
+}
+
 template<class Traits>
 void Channel<Traits>::process(const Job& job) {
     const auto t0 = Clock::now();
@@ -567,7 +589,7 @@ void Channel<Traits>::process(const Job& job) {
             if (stop_.load(std::memory_order_relaxed)) fail(std::string("glmxfer: stopped while waiting for a ") + what);
             if ((++n & 1023U) == 0 && Clock::now() > deadline)
                 fail(std::string("glmxfer: ") + what + " of sequence " + std::to_string(job.sequence) +
-                     " not published within the timeout");
+                     " not published within the timeout" + timeout_snapshot(job));
             _mm_pause();
         }
     };

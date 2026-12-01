@@ -170,6 +170,7 @@ private:
     void release_buffers() noexcept;  // idempotent: the destructor and a failed init()
     void run();
     void process(const Job& job);
+    [[nodiscard]] std::string timeout_snapshot(const Job& job) const;
     void post(const Job& job);
     [[noreturn]] void fail(const std::string& why);
     std::byte* tx_slot(std::uint64_t sequence) const;
